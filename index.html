@@ -1062,7 +1062,9 @@ const CONFIG = {
   // quantos minutos sem heartbeat até considerar o usuário desconectado
   ONLINE_MIN: 5,
   // intervalo do heartbeat enviado pelo navegador (ms)
-  HEARTBEAT_MS: 60000
+  HEARTBEAT_MS: 60000,
+  // intervalo da atualização automática do Painel (ms)
+  DASH_REFRESH_MS: 30000
 };
 
 /* logo: marca vetorial usada como fallback se o link não carregar */
@@ -1138,6 +1140,10 @@ let _hbTimer = null, _sesTimer = null;
 let _lequeAberto = false;   // estado do bloco "Estoque sobre rodas"
 let _sesCache = [];
 let _pendTimer = null, _pendCache = [];
+let _dashTimer = null;          // atualização automática do Painel
+let _dashCarregando = false;    // evita duas cargas do Painel ao mesmo tempo
+let _dashSilencioso = false;    // true = atualização automática (sem spinner nem animação)
+let _dashUltima = 0;            // momento da última atualização concluída
 
 function toast(msg, type="ok"){
   const t=$("#toast");
@@ -1190,12 +1196,14 @@ function enterApp(){
   const _bcu = $("#btnConfPorUsuario"); if(_bcu) _bcu.classList.toggle("hidden", !ehProprietario());
   iniciarHeartbeat();
   iniciarVigiaPendencias();
-  loadFiliais().then(loadDashboard);
+  loadFiliais().then(()=>loadDashboard());
+  iniciarAutoDashboard();
 }
 
 $("#btnLogout").addEventListener("click", async ()=>{
   try{ await API.post("logout",{login:(STATE.user&&STATE.user.login)||""}); }catch(e){}
   pararHeartbeat();
+  pararAutoDashboard();
   if(_pendTimer){ clearInterval(_pendTimer); _pendTimer=null; }
   if(_sesTimer){ clearInterval(_sesTimer); _sesTimer=null; }
   STATE.user=null;
@@ -1233,6 +1241,7 @@ function sessaoEncerrada(motivo){
   _kicked = true;
   // para tudo o que fala com a API
   pararHeartbeat();
+  pararAutoDashboard();
   if(_pendTimer){ clearInterval(_pendTimer); _pendTimer=null; }
   if(_sesTimer){ clearInterval(_sesTimer); _sesTimer=null; }
   STATE.user = null;
@@ -1267,6 +1276,8 @@ $$(".nav-item").forEach(btn=>{
     $$(".nav-item").forEach(b=>b.classList.toggle("active", b===btn));
     $$(".view").forEach(s=>s.classList.toggle("active", s.id==="view-"+v));
     if(_sesTimer && v!=="sessoes"){ clearInterval(_sesTimer); _sesTimer=null; }
+    // voltando ao Painel: atualiza na hora se os dados já passaram do intervalo
+    if(v==="dashboard" && Date.now()-_dashUltima >= CONFIG.DASH_REFRESH_MS) loadDashboard({silencioso:true});
     if(v==="movimento"){ popularChipsFiliais(); loadMovimento(); }
     if(v==="lancar") loadLancar();
     if(v==="frota") loadFrota();
@@ -1309,16 +1320,37 @@ async function loadFiliais(){
 /* =================================================================
    DASHBOARD
    ================================================================= */
-$("#btnRefresh").addEventListener("click", loadDashboard);
-$("#filialFilter").addEventListener("change", loadDashboard);
+$("#btnRefresh").addEventListener("click", ()=>loadDashboard());
+$("#filialFilter").addEventListener("change", ()=>loadDashboard());
 $("#periodoFilter").addEventListener("change", ()=>{
   const custom = $("#periodoFilter").value === "custom";
   $("#periodoIni").style.display = custom ? "" : "none";
   $("#periodoFim").style.display = custom ? "" : "none";
   if(!custom) loadDashboard();
 });
-$("#periodoIni").addEventListener("change", loadDashboard);
-$("#periodoFim").addEventListener("change", loadDashboard);
+$("#periodoIni").addEventListener("change", ()=>loadDashboard());
+$("#periodoFim").addEventListener("change", ()=>loadDashboard());
+
+/* ---------- atualização automática do Painel (a cada 30s) ----------
+   Só roda com o usuário logado, a tela Painel aberta e a aba do navegador
+   visível. A atualização é "silenciosa": não mostra spinner, não reanima as
+   barras e mantém abertos os caminhões que o usuário expandiu. */
+function painelVisivel(){
+  const v = $("#view-dashboard");
+  return !!(STATE.user && !_kicked && v && v.classList.contains("active")
+            && document.visibilityState === "visible");
+}
+function iniciarAutoDashboard(){
+  pararAutoDashboard();
+  _dashTimer = setInterval(()=>{
+    if(painelVisivel()) loadDashboard({silencioso:true});
+  }, CONFIG.DASH_REFRESH_MS);
+}
+function pararAutoDashboard(){ if(_dashTimer){ clearInterval(_dashTimer); _dashTimer=null; } }
+// ao voltar para a aba do navegador, atualiza na hora se os dados estiverem velhos
+document.addEventListener("visibilitychange", ()=>{
+  if(painelVisivel() && Date.now()-_dashUltima >= CONFIG.DASH_REFRESH_MS) loadDashboard({silencioso:true});
+});
 
 function dashPeriodo(){
   const iso = d => d.toISOString().slice(0,10);
@@ -1374,13 +1406,25 @@ function normalizaTanque(t){
   };
 }
 
-async function loadDashboard(){
+async function loadDashboard(opts){
+  if(_dashCarregando) return;            // já tem uma carga em andamento
+  _dashCarregando = true;
+  _dashSilencioso = !!(opts && opts.silencioso === true);
+  try{ await _carregarDashboard(); }
+  finally{
+    _dashCarregando = false;
+    _dashSilencioso = false;
+    _dashUltima = Date.now();
+  }
+}
+
+async function _carregarDashboard(){
   const filial = $("#filialFilter").value;
   const per = dashPeriodo();
   const perParams = {}; if(per.ini) perParams.data_ini=per.ini; if(per.fim) perParams.data_fim=per.fim;
   const base = Object.assign({}, filial?{filial}:{}, perParams);
 
-  renderTanksLoading();
+  if(!_dashSilencioso) renderTanksLoading();
   try{
     const tq = await API.get("tanques_status");
     const bruto = (tq.ok && tq.data) ? tq.data : [];
@@ -1413,9 +1457,10 @@ async function loadDashboard(){
   }catch(e){ renderRank([]); }
 
   const rp = rotuloPeriodo();
-  $("#dashSub").textContent = filial
+  const hora = new Date().toLocaleTimeString("pt-BR",{hour:"2-digit",minute:"2-digit",second:"2-digit"});
+  $("#dashSub").textContent = (filial
     ? `Filial ${filial} · volumetria e consumo · ${rp}`
-    : `Consolidado de todas as filiais · ${rp}`;
+    : `Consolidado de todas as filiais · ${rp}`) + ` · atualizado às ${hora}`;
 }
 
 /* Avisa na tela quando o Apps Script ainda não devolve tipo/compartimentos.
@@ -1469,7 +1514,7 @@ function renderTanks(tanks){
       const h = Math.max(0, Math.min(100,(f.litros/cap)*100));
       const bottom = acumulado; acumulado += h;
       const cor = t.abaixo && faixas.length===1 ? "var(--red)" : corProduto(f.produto);
-      return `<div class="gauge-fill" style="bottom:${bottom}%;height:0%;background:${cor}" data-h="${h}"></div>`;
+      return `<div class="gauge-fill" style="bottom:${bottom}%;height:${_dashSilencioso?h:0}%;background:${cor}" data-h="${h}"></div>`;
     }).join("");
 
     const misto = faixas.length>1;
@@ -1480,7 +1525,7 @@ function renderTanks(tanks){
       `<span><i style="background:${corProduto(f.produto)}"></i>${esc(String(f.produto||"").toLowerCase())} ${fmt(f.litros)} L</span>`
     ).join("");
 
-    return `<div class="tank ${abaixo?'low':''} fade-in">
+    return `<div class="tank ${abaixo?'low':''}${_dashSilencioso?"":" fade-in"}">
       <div class="gauge">
         <div class="gauge-min" style="bottom:${minPct}%"></div>
         ${camadas}
@@ -1515,6 +1560,9 @@ function renderMobileTanks(moveis){
   if(!moveis || !moveis.length){ bloco.classList.add("hidden"); row.innerHTML=""; return; }
   bloco.classList.remove("hidden");
 
+  // guarda quais caminhões estavam abertos para reabrir após a atualização
+  const abertos = new Set($$("#mtanksRow .mtank.open").map(c=>c.id));
+
   row.innerHTML = moveis.map((t,idx)=>{
     const comps = t.compartimentos||[];
     const total = t.saldo;
@@ -1530,7 +1578,7 @@ function renderMobileTanks(moveis){
     const camadas = Object.keys(porProduto).map(p=>{
       const h = cap>0 ? Math.max(0,Math.min(100,(porProduto[p]/cap)*100)) : 0;
       const bottom = acumulado; acumulado += h;
-      return `<div class="gauge-fill" style="bottom:${bottom}%;height:0%;background:${corProduto(p)}" data-h="${h}"></div>`;
+      return `<div class="gauge-fill" style="bottom:${bottom}%;height:${_dashSilencioso?h:0}%;background:${corProduto(p)}" data-h="${h}"></div>`;
     }).join("");
 
     const linhas = Object.keys(porProduto).map(p=>
@@ -1547,7 +1595,7 @@ function renderMobileTanks(moveis){
       const cor = c.saldo<0 ? "var(--red)" : corProduto(c.produto);
       const vazio = c.saldo<=0;
       return `<div class="comp" style="flex:${c.capacidade}">
-        ${vazio?"":`<div class="comp-fill" style="height:0%;background:${cor}" data-h="${pct}"></div>`}
+        ${vazio?"":`<div class="comp-fill" style="height:${_dashSilencioso?pct:0}%;background:${cor}" data-h="${pct}"></div>`}
         <div class="comp-lbl ${vazio?'dim':''}">${vazio?(c.saldo<0?fmt(c.saldo):'vazio'):fmt(c.saldo)}${vazio?"":`<em>${esc(String(c.produto||"").toLowerCase())}</em>`}</div>
       </div>`;
     }).join("");
@@ -1568,8 +1616,9 @@ function renderMobileTanks(moveis){
           : (total>0 ? `<span class="tank-badge ok"><span class="dot"></span>Carregado</span>`
                      : `<span class="tank-badge" style="background:var(--panel-2);color:var(--txt-faint)">Vazio</span>`));
 
-    return `<div class="mtank fade-in" id="mt${idx}">
-      <button class="mtank-head" aria-expanded="false" onclick="toggleMTank('mt${idx}',this)">
+    const aberto = abertos.has("mt"+idx);
+    return `<div class="mtank${_dashSilencioso?"":" fade-in"}${aberto?" open":""}" id="mt${idx}">
+      <button class="mtank-head" aria-expanded="${aberto?"true":"false"}" onclick="toggleMTank('mt${idx}',this)">
         <div class="gauge" style="width:52px;min-height:150px">${camadas}</div>
         <div class="tank-info" style="min-width:0">
           <div>
@@ -1673,7 +1722,7 @@ function renderKPIs(custoTotal, litrosSaida){
   kpis.push({label:"Litros abastecidos", icon:'<path d="M3 3v18h18"/><path d="M7 14l4-4 3 3 5-6"/>', val:fmt(litrosSaida), unit:"L", note:"saídas no período"});
 
   $("#kpiRow").innerHTML = kpis.map(k=>`
-    <div class="kpi fade-in">
+    <div class="kpi${_dashSilencioso?"":" fade-in"}">
       <div class="kpi-label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">${k.icon}</svg>${k.label}</div>
       <div class="kpi-value">${k.val}${k.unit?` <small>${k.unit}</small>`:""}</div>
       <div class="kpi-note">${k.note}</div>
@@ -1687,7 +1736,7 @@ function renderConsumo(saldos){
     const w = (s/maxSaida)*100;
     return `<div class="bar-row">
       <div class="bar-label">${p.charAt(0)+p.slice(1).toLowerCase()}</div>
-      <div class="bar-track"><div class="bar-fill" style="width:0%;background:${corProduto(p)}" data-w="${w}"></div></div>
+      <div class="bar-track"><div class="bar-fill" style="width:${_dashSilencioso?w:0}%;background:${corProduto(p)}" data-w="${w}"></div></div>
       <div class="bar-val">${fmt(s)} L</div>
     </div>`;
   }).join("");
